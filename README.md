@@ -21,8 +21,8 @@ reports, the price cache and the settings live in a local folder outside the rep
 
 | Section | What | How |
 |---|---|---|
-| Account | total assets, cash, buying power, invested, unrealized and today's P&L | OpenD `accinfo_query`, refreshed every 60 s |
-| Positions | quantity, price, value, weight, P&L % | OpenD `position_list_query` (US) |
+| Account | total assets, buying power, invested, unrealized and today's P&L, open risk | OpenD `accinfo_query`, refreshed every 60 s |
+| Positions | quantity, price, value, weight, risk % to the stop, P&L % | OpenD `position_list_query` (US) |
 | Risk | beta to SPY, VaR 95% (1 day), bad-day average (expected shortfall), volatility, a 5% SPY drop, average correlation, largest position and sector | a year of daily prices, today's weights; recalculated by the daily jobs |
 | Outlook | the move overnight and in the pre-market (or on the day, after the close), trend, the move options expect, implied vs realized vol, dealer gamma | OpenD snapshot, daily prices, Yahoo option chains through optlib |
 
@@ -83,7 +83,8 @@ Optional: `%LOCALAPPDATA%\portfolio-monitor\settings.local.json`, any of
 
 ```json
 {"env": "real", "currency": "JPY", "refresh_seconds": 30, "market_symbols": ["SPY", "QQQ", "IWM"],
- "limits": {"position_share": 0.30}, "sectors": {"ARM": "Technology"}}
+ "limits": {"position_share": 0.30, "open_risk": 0.08}, "sectors": {"ARM": "Technology"},
+ "stops": {"NVDA": 120, "JP.1699": 640}}
 ```
 
 ## How the risk numbers are computed
@@ -99,8 +100,24 @@ year's daily returns: "if you had held exactly this for a year".
 * **Average correlation** is the mean of the pairwise correlations of the holdings: near 1, they all move
   together and diversification does little.
 * **SPY −5%** is −5% × beta × total assets.
+* **Risk % per position** is the risk-per-trade rule from intraday-quant's risk manager, applied to what
+  you hold: (price − stop) × quantity ÷ total assets, the share of the account lost if the stock falls to
+  its stop. The stop is yours if you set one (`"stops": {"NVDA": 120}` in the settings), otherwise 2 × ATR(14)
+  below the last close. **Open risk** ("portfolio heat") is the sum: what you lose if every stop is hit.
+  Limits: 2% per position, 6% in total.
 
 A position with no price history (a recent IPO) is left out of beta and VaR, and the window says so.
+
+**Other markets.** Japanese (and other non-US) positions are converted to the account's currency at the
+rate implied by OpenD (total assets asked in both currencies). Their history comes from OpenD, or from
+Yahoo (`1699.T`) when the account has no quote rights for that market; it is in their own currency and on
+their own exchange's days, so their beta and correlation to SPY read lower than a same-day comparison.
+
+**Sectors** come from a short built-in list; anything else is "Other". Name yours in the settings, e.g.
+`"sectors": {"IREN": "Technology", "SMR": "Industrials"}`.
+
+**Option prices outside market hours.** Yahoo's bids and asks are zero then, so the outlook prices each
+contract at its last trade of the last few days and says so ("from last trades").
 
 ## Layout
 

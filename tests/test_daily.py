@@ -75,3 +75,49 @@ def test_old_reports_are_pruned(monkeypatch):
         daily.write({"ny_date": d, "when": "pre", "x": 1})
     assert sorted(p.name for p in paths.reports().iterdir()) == ["2026-12-02-pre.json", "2026-12-03-pre.json",
                                                                  "latest.json"]
+
+
+def test_a_japanese_position_without_history_does_not_stop_the_job():
+    from dataclasses import replace
+
+    from portmon.account import OpenDError, Position
+
+    now = at("2026-12-30 17:00")
+    f = fakes(now, chain_fails=True)
+    base = demo_account()
+    jp = Position("1699", "NF Crude Oil", 100, 100, 450.0, 452.0, 290.0, 1.3, 0.4, 0.0, market="JP",
+                  currency="JPY")
+    f["read_account"] = lambda: replace(base, positions=[*base.positions, jp])
+    bars = f["fetch_bars"]
+
+    def fetch(s, a, b):
+        if s == "JP.1699":
+            raise OpenDError("1699: Unknown stock. 1699")
+        return bars(s, a, b)
+
+    f["fetch_bars"] = fetch
+    rep = daily.run("post", paths.settings(), now=now, **f)
+    assert rep["risk"]["no_history"] == ["JP.1699"]
+    assert any("Unknown stock" in e for e in rep["errors"])
+    assert rep["risk"]["beta"] > 0
+
+
+def test_off_hours_chain_is_priced_at_last_trades():
+    pytest.importorskip("optlib")
+    from portmon import outlook
+
+    now = at("2026-12-30 00:40")                      # overnight: Yahoo's bids and asks are zero
+    c = demo.chain("SPY", now, sigma=0.16)
+    c["last"], c["bid"], c["ask"] = c["mid"], 0.0, 0.0
+    c["last_trade_ts"] = now - pd.Timedelta(hours=9)
+    near = c[(c.strike - c.spot).abs() <= 0.08 * c.spot]
+    c.loc[near.index[:5], "last_trade_ts"] = now - pd.Timedelta(days=30)   # stale contracts are dropped
+    out = daily.last_trade_chain(c)
+    assert out.attrs["source"] == "last trades" and len(out) == len(near) - 5
+    assert (out["mid"] == out["last"]).all()
+    b = demo.bars(["SPY"], now.tz_convert(NY).date())["SPY"]
+    s = outlook.read_symbol("SPY", b, None, out, now)
+    assert any("from last trades" in t for _, t in s["readings"])
+    c["last_trade_ts"] = now - pd.Timedelta(days=30)
+    with pytest.raises(ValueError, match="contracts traded"):
+        daily.last_trade_chain(c)

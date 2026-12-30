@@ -56,11 +56,40 @@ def clean(x):
     return x
 
 
-def option_chain(symbol: str, now: pd.Timestamp) -> pd.DataFrame | None:
-    """Today's option chain (Yahoo, through intraday-quant's collector), cleaned; None if it fails."""
+def option_chain(symbol: str, now: pd.Timestamp) -> pd.DataFrame:
+    """The option chain (Yahoo, through intraday-quant's collector), cleaned.
+
+    Outside market hours Yahoo's bids and asks are zero, which the collector rightly rejects; the
+    outlook then prices each contract at its last trade instead (see :func:`last_trade_chain`).
+    """
     from intraday.collect import chains
 
-    return chains.clean(chains.fetch(symbol, now))
+    raw = chains.fetch(symbol, now)
+    try:
+        return chains.clean(raw)
+    except chains.ChainError:
+        return last_trade_chain(raw)
+
+
+def last_trade_chain(raw: pd.DataFrame, moneyness: float = 0.08, max_age_days: int = 5,
+                     min_rows: int = 30) -> pd.DataFrame:
+    """A chain priced at each contract's last trade (of the last few days), for when no quotes are live.
+
+    Less precise than live quotes (the trades happened at different times), so the outlook says where
+    the prices came from. Raises ValueError when too few contracts traded recently.
+    """
+    spot = float(raw["spot"].iloc[0])
+    now = pd.Timestamp(raw["snapshot_ts"].iloc[0])
+    age = now - pd.to_datetime(raw["last_trade_ts"], utc=True)
+    keep = ((raw["strike"] - spot).abs().le(moneyness * spot) & raw["last"].gt(0) & raw["T"].gt(0)
+            & age.le(pd.Timedelta(days=max_age_days)) & ~raw.duplicated(["expiry", "strike", "type"], keep="last"))
+    out = raw[keep].copy()
+    out["bid"] = out["ask"] = out["mid"] = out["last"]
+    out = out.sort_values(["expiry", "type", "strike"]).reset_index(drop=True)
+    if len(out) < min_rows or set(out["type"]) != {"C", "P"}:
+        raise ValueError(f"only {len(out)} contracts traded in the last {max_age_days} days")
+    out.attrs["source"] = "last trades"
+    return out
 
 
 def run(when: str, settings: dict | None = None, env: str | None = None, force: bool = False,
@@ -86,10 +115,12 @@ def run(when: str, settings: dict | None = None, env: str | None = None, force: 
     read_account = read_account or (lambda: acct.read_account(env, st["currency"], host, port))
     a = read_account()
     market = list(st["market_symbols"])
-    symbols = [p.symbol for p in a.positions] + [risk.BENCH] + market
+    symbols = [p.key for p in a.positions] + [risk.BENCH] + market
+    failed: list[str] = []
     bars = prices.daily_bars(symbols, host=host, port=port, fetch=fetch_bars,
-                             today=now.tz_convert(NY).date())
-    r = risk.compute(a, prices.closes(bars), st["limits"], st["sectors"])
+                             today=now.tz_convert(NY).date(), failed=failed)
+    errors += [f"price history {f}" for f in failed]
+    r = risk.compute(a, prices.closes(bars), st["limits"], st["sectors"], bars=bars, stops=st.get("stops"))
 
     try:
         snaps = (fetch_snaps or (lambda s: prices.snapshots(s, host, port)))(market)

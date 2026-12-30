@@ -41,7 +41,10 @@ DEFAULT_SETTINGS = {
         "beta": 1.3,
         "var95_share": 0.02,        # a 1-in-20 bad day losing more than 2% of total assets
         "power_used": 0.8,          # more than 80% of buying power in use
+        "position_risk": 0.02,      # one position losing more than 2% of total assets at its stop
+        "open_risk": 0.06,          # all stops hit losing more than 6% ("portfolio heat")
     },
+    "stops": {},                    # your stop prices, e.g. {"NVDA": 120, "JP.1699": 640}; else 2 x ATR
     "sectors": {},                  # your own overrides, e.g. {"ARM": "Technology"}
 }
 

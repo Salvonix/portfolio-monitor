@@ -77,6 +77,7 @@ def options_view(chain: pd.DataFrame | None, bars: pd.DataFrame) -> dict:
         "gex_total": s["gex_total"],
         "gamma_flip": s["gamma_flip"],
         "top_gamma_strike": s["top_gamma_strike"],
+        "source": chain.attrs.get("source", "live quotes"),
     }
 
 
@@ -114,8 +115,9 @@ def read_symbol(symbol: str, bars: pd.DataFrame, snap: pd.Series | None, chain: 
     opt = options_view(chain, bars)
     out["options"] = opt
     if opt:
+        src = "" if opt["source"] == "live quotes" else " (from last trades: market closed)"
         readings.append((0, f"options expect ±{opt['expected_move_pct']:.1%} (±${opt['expected_move']:.2f}) "
-                            "next session"))
+                            f"next session{src}"))
         ivrv = opt["iv_rv"]
         if ivrv == ivrv:
             if ivrv > 1.25:

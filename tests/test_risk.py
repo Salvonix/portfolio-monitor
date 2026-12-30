@@ -75,3 +75,28 @@ def test_an_empty_account():
     assert r["positions"] == 0 and r["invested_share"] == 0
     assert "beta" not in r and r["warnings"] == []
     assert not math.isnan(r["cash_share"])
+
+
+def test_stop_risk_per_position_and_open_risk():
+    idx = pd.bdate_range("2026-11-01", periods=30)
+    flat = pd.DataFrame({"open": 100.0, "high": 102.0, "low": 98.0, "close": 100.0}, index=idx)   # ATR 4
+    a = account([("AAA", 10, 100.0), ("BBB", 5, 100.0)], cash=500.0)                            # 2000 total
+    r = risk.position_risk(a, {"AAA": flat, "BBB": flat}, stops={"bbb": 90})
+    aaa, bbb = r["positions"]["AAA"], r["positions"]["BBB"]
+    assert aaa["source"] == "2 ATR" and aaa["stop"] == pytest.approx(92.0)
+    assert aaa["risk"] == pytest.approx(80.0) and aaa["risk_pct"] == pytest.approx(0.04)
+    assert bbb["source"] == "yours" and bbb["risk"] == pytest.approx(50.0)
+    assert r["open_risk_pct"] == pytest.approx(0.065)
+    w = risk.warnings({"largest_position": [None, 0], "largest_sector": [None, 0], "power_used": 0,
+                       "stop_risk": r}, {"open_risk": 0.06, "position_risk": 0.02})
+    assert any("open risk 6.5%" in x for x in w) and any("AAA risks 4.0%" in x for x in w)
+
+
+def test_stop_risk_of_a_yen_position_is_in_dollars():
+    idx = pd.bdate_range("2026-11-01", periods=30)
+    bars = pd.DataFrame({"open": 680.0, "high": 690.0, "low": 670.0, "close": 680.0}, index=idx)  # ATR 20 yen
+    jp = Position("1699", "NF", 50, 50, 673.0, 684.5, 219.04, 3.6, 1.7, 0.0, market="JP", currency="JPY")
+    a = Account("real", 1, "USD", 2000.0, 100.0, 1900.0, 100.0, 100.0, 100.0, 0.0, 0.0, [jp])
+    r = risk.position_risk(a, {"JP.1699": bars})["positions"]["JP.1699"]
+    assert r["stop"] == pytest.approx(644.5)                                  # yen
+    assert r["risk"] == pytest.approx(40 * 50 * 219.04 / (684.5 * 50))       # dollars

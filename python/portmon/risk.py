@@ -11,7 +11,15 @@ not a forecast of tomorrow.
   past daily returns) and from the normal approximation (1.645 x daily vol); expected shortfall is the
   average loss on the days beyond it;
 * correlation: the average pairwise correlation of the holdings (near 1: they all move together);
-* stress: what a 5% SPY drop would cost through beta.
+* stress: what a 5% SPY drop would cost through beta;
+* **risk % per position** (the risk-per-trade idea from intraday-quant's risk manager): how much of total
+  assets you lose if the stock falls to its stop. The stop is yours if you set one in the settings
+  (``"stops": {"NVDA": 120}``), otherwise 2 x ATR(14) below the last close, a usual volatility stop. The
+  sum over positions is the **open risk** ("portfolio heat"): what you lose if every stop is hit.
+
+Positions outside the US (a Japanese ETF, say) count with their value in the account's currency; their
+history is in their own currency (the exchange rate's moves are left out) and on their own exchange's
+days, so their beta and correlation to SPY read lower than a same-day comparison would.
 """
 from __future__ import annotations
 
@@ -44,7 +52,53 @@ LABELS = {
     "beta": "Beta to SPY",
     "var95_share": "VaR 95% (1 day)",
     "power_used": "Buying power used",
+    "open_risk": "Open risk (all stops hit)",
+    "position_risk": "Risk of one position",
 }
+
+ATR_DAYS = 14
+ATR_STOP = 2.0
+
+
+def atr(bars: pd.DataFrame, days: int = ATR_DAYS) -> float:
+    """Average true range over the last ``days`` sessions (simple average)."""
+    b = bars.dropna()
+    if len(b) < days + 1:
+        return math.nan
+    prev = b["close"].shift(1)
+    tr = pd.concat([b["high"] - b["low"], (b["high"] - prev).abs(), (b["low"] - prev).abs()], axis=1).max(axis=1)
+    return float(tr.iloc[-days:].mean())
+
+
+def position_risk(account: Account, bars: dict, stops: dict | None = None) -> dict:
+    """Per position: stop, distance, dollars and % of total assets lost at the stop; and the total.
+
+    Prices and stops are in the stock's own currency; the loss is converted to the account's with the
+    position's own value/price ratio, so a yen stock's risk comes out in dollars too.
+    """
+    stops = {k.upper(): float(v) for k, v in (stops or {}).items()}
+    total = account.total_assets
+    rows, open_risk = {}, 0.0
+    for p in account.positions:
+        if not (p.qty and p.price and p.value == p.value):
+            continue
+        b = bars.get(p.key)
+        a = atr(b) if b is not None else math.nan
+        stop = stops.get(p.key.upper(), stops.get(p.symbol.upper()))
+        source = "yours"
+        if stop is None:
+            stop, source = (p.price - ATR_STOP * a if a == a else math.nan), f"{ATR_STOP:g} ATR"
+        if stop != stop:
+            rows[p.key] = {"stop": None, "source": "no history", "risk": None, "risk_pct": None}
+            continue
+        per_unit = max(p.price - stop, 0.0)
+        loss = per_unit * p.qty * (p.value / (p.price * p.qty))      # in the account's currency
+        rows[p.key] = {"stop": stop, "source": source, "atr": a, "distance_pct": per_unit / p.price,
+                       "risk": loss, "risk_pct": loss / total if total > 0 else math.nan}
+        open_risk += loss
+    return {"positions": rows, "open_risk": open_risk,
+            "open_risk_pct": open_risk / total if total > 0 else math.nan}
+
 
 
 def returns(closes: pd.DataFrame) -> pd.DataFrame:
@@ -66,11 +120,15 @@ def betas(rets: pd.DataFrame, bench: str = BENCH) -> pd.Series:
 
 
 def compute(account: Account, closes: pd.DataFrame, limits: dict | None = None,
-            sectors: dict | None = None, bench: str = BENCH) -> dict:
-    """Every risk number for the account, as a JSON-ready dict (see the module docstring)."""
+            sectors: dict | None = None, bench: str = BENCH, bars: dict | None = None,
+            stops: dict | None = None) -> dict:
+    """Every risk number for the account, as a JSON-ready dict (see the module docstring).
+
+    ``bars`` (daily OHLC per key) enables the stop-based risk % per position.
+    """
     total = account.total_assets
     pos = [p for p in account.positions if p.value == p.value and p.value != 0]
-    values = pd.Series({p.symbol: p.value for p in pos}, dtype=float)
+    values = pd.Series({p.key: p.value for p in pos}, dtype=float)
     w = values / total if total > 0 else values * 0
     sector_map = {**SECTORS, **(sectors or {})}
     by_sector = w.groupby(lambda s: sector_map.get(s, "Other")).sum().sort_values(ascending=False)
@@ -120,6 +178,9 @@ def compute(account: Account, closes: pd.DataFrame, limits: dict | None = None,
             "correlation": {s: {t: float(corr[i, j]) for j, t in enumerate(held)} for i, s in enumerate(held)},
             "stress_spy_minus_5": -0.05 * beta * total,
         })
+    if bars is not None:
+        out["stop_risk"] = position_risk(account, bars, stops)
+    out["unconverted"] = list(getattr(account, "unconverted", []))
     out["warnings"] = warnings(out, limits or {})
     return out
 
@@ -143,6 +204,16 @@ def warnings(risk: dict, limits: dict) -> list[str]:
                                                  f"(limit {limits.get('var95_share', 0):.1%})")
     over("power_used", risk["power_used"], f"{risk['power_used']:.0%} of buying power in use "
                                            f"(limit {limits.get('power_used', 0):.0%})")
+    sr = risk.get("stop_risk")
+    if sr:
+        over("open_risk", sr["open_risk_pct"], f"open risk {sr['open_risk_pct']:.1%}: lost if every stop is hit "
+                                               f"(limit {limits.get('open_risk', 0):.0%})")
+        lim = limits.get("position_risk")
+        for k, r in sr["positions"].items():
+            if lim is not None and r.get("risk_pct") is not None and r["risk_pct"] > lim:
+                lines.append(f"{k} risks {r['risk_pct']:.1%} of total assets to its stop (limit {lim:.1%})")
+    if risk.get("unconverted"):
+        lines.append("no exchange rate for " + ", ".join(risk["unconverted"]) + ": its value is in its own currency")
     if risk.get("no_history"):
         lines.append("no price history for " + ", ".join(risk["no_history"]) + ": left out of beta and VaR")
     return lines

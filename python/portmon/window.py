@@ -39,6 +39,8 @@ from portmon import paths
 BG, PANEL, LINE = "#16181d", "#1e2128", "#2b2f38"
 TEXT, MUTED, FAINT = "#e7e9ee", "#9aa1ad", "#6b7280"
 UP, DOWN, WARN = "#3fb27f", "#e5534b", "#e0a03a"
+MAX_ROWS = 10           # positions shown before the table scrolls
+WIDTH = 440
 
 STYLE = f"""
 QWidget#root {{ background: {BG}; border: 1px solid {LINE}; border-radius: 10px; }}
@@ -186,8 +188,8 @@ class Monitor(QWidget):
         grid.setHorizontalSpacing(14)
         grid.setVerticalSpacing(2)
         self.cells = {}
-        for i, (key, name) in enumerate((("buying_power", "Buying power"), ("cash", "Cash"),
-                                         ("market_value", "Invested"), ("unrealized_pl", "Unrealized"))):
+        for i, (key, name) in enumerate((("buying_power", "Buying power"), ("market_value", "Invested"),
+                                         ("unrealized_pl", "Unrealized"), ("open_risk", "Open risk"))):
             grid.addWidget(label(name, "faint"), (i // 2) * 2, i % 2)
             self.cells[key] = label("–", "value")
             grid.addWidget(self.cells[key], (i // 2) * 2 + 1, i % 2)
@@ -195,8 +197,9 @@ class Monitor(QWidget):
         b.addLayout(top)
 
         b.addWidget(label("POSITIONS", "section"))
-        self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(["Symbol", "Qty", "Price", "Value", "Weight", "P&L"])
+        self.table = QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(["Symbol", "Qty", "Price", "Value", "Weight", "Risk", "P&L"])
+        self.table.horizontalHeaderItem(5).setToolTip("% of total assets lost if the stock falls to its stop")
         self.table.verticalHeader().hide()
         self.table.setShowGrid(False)
         self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -245,7 +248,7 @@ class Monitor(QWidget):
         self.foot = label("", "faint")
         self.foot.setWordWrap(True)
         v.addWidget(self.foot)
-        self.setFixedWidth(400)
+        self.setFixedWidth(WIDTH)
 
     # ------------------------------------------------------------------ data
 
@@ -287,11 +290,16 @@ class Monitor(QWidget):
             base = a.total_assets - day
             self.today.setText(f"Today {money(day, cur, sign=True)} ({pct(day / base if base else 0, True, 2)})")
             self.today.setStyleSheet(f"color: {tone_color(day)};")
-            for key, cell in self.cells.items():
-                x = getattr(a, key)
-                cell.setText(money(x, cur, sign=key == "unrealized_pl"))
-                if key == "unrealized_pl":
-                    cell.setStyleSheet(f"color: {tone_color(x)};")
+            unreal = a.unrealized_pl
+            if unreal != unreal:                      # OpenD left it empty: add up the positions
+                unreal = sum(p.pl for p in a.positions if p.pl == p.pl)
+            values = {"buying_power": a.buying_power, "market_value": a.market_value, "unrealized_pl": unreal}
+            for key, x in values.items():
+                self.cells[key].setText(money(x, cur, sign=key == "unrealized_pl"))
+            self.cells["unrealized_pl"].setStyleSheet(f"color: {tone_color(unreal)};")
+            self.cells["buying_power"].setToolTip(f"Cash {money(a.cash, cur)}; buying power can be higher on "
+                                                  "a margin account")
+            self._open_risk(rep, cur)
             self._positions(a)
         self._risk(rep, a)
         self._outlook(rep)
@@ -309,14 +317,30 @@ class Monitor(QWidget):
                           f"{self.settings['refresh_seconds']} s. Read-only.")
         self._fit()
 
+    def _open_risk(self, rep: dict | None, cur: str):
+        sr = ((rep or {}).get("risk") or {}).get("stop_risk")
+        cell = self.cells["open_risk"]
+        if not sr or sr.get("open_risk_pct") is None:
+            cell.setText("–")
+            return
+        x = sr["open_risk_pct"]
+        over = x > self.settings["limits"].get("open_risk", math.inf)
+        cell.setText(("⚠ " if over else "") + pct(x))
+        cell.setStyleSheet(f"color: {WARN};" if over else "")
+        cell.setToolTip(f"{money(sr['open_risk'], cur)} lost if every position falls to its stop "
+                        "(your stops from the settings, else 2 x ATR below the close)")
+
     def _positions(self, a: acct.Account):
         rows = sorted(a.positions, key=lambda p: -(p.value if p.value == p.value else 0))
         self.table.setRowCount(len(rows))
         for i, p in enumerate(rows):
             w = p.value / a.total_assets if a.total_assets else math.nan
             pl = p.pl_pct / 100 if p.pl_pct == p.pl_pct else math.nan
-            cells = [p.symbol, f"{p.qty:g}", f"{p.price:,.2f}", money(p.value, a.currency), pct(w),
-                     pct(pl, True)]
+            name = p.symbol if p.market == "US" else f"{p.symbol} {p.market}"
+            px = f"¥{p.price:,.0f}" if p.currency == "JPY" else f"{p.price:,.2f}"
+            sr = (((self.report or {}).get("risk") or {}).get("stop_risk") or {}).get("positions", {}).get(p.key)
+            rk = sr.get("risk_pct") if sr else None
+            cells = [name, f"{p.qty:g}", px, money(p.value, a.currency), pct(w), pct(rk), pct(pl, True)]
             for j, text in enumerate(cells):
                 it = QTableWidgetItem(text)
                 it.setTextAlignment(Qt.AlignmentFlag.AlignVCenter
@@ -326,12 +350,26 @@ class Monitor(QWidget):
                     f.setBold(True)
                     it.setFont(f)
                     it.setToolTip(p.name)
-                if j == 5:
+                if j == 5 and sr:
+                    if sr.get("stop") is not None:
+                        stop = f"¥{sr['stop']:,.0f}" if p.currency == "JPY" else f"{sr['stop']:,.2f}"
+                        it.setToolTip(f"Stop {stop} ({sr['source']}), {pct(sr.get('distance_pct'))} below; "
+                                      f"loses {money(sr['risk'], a.currency)}")
+                    else:
+                        it.setToolTip("No price history: no stop")
+                    if rk is not None and rk > self.settings["limits"].get("position_risk", math.inf):
+                        it.setForeground(QColor(WARN))
+                if j == 6:
                     it.setForeground(QColor(tone_color(pl)))
                 self.table.setItem(i, j, it)
-        for j, wd in enumerate((56, 40, 66, 84, 56, 70)):
+        for j, wd in enumerate((62, 36, 62, 80, 54, 48, 62)):
             self.table.setColumnWidth(j, wd)
-        h = self.table.horizontalHeader().height() + 20 * max(len(rows), 1) + 4
+        shown = min(max(len(rows), 1), MAX_ROWS)                       # more rows scroll
+        self.table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded if len(rows) > MAX_ROWS
+                                              else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.table.resizeRowsToContents()
+        rows_h = sum(self.table.rowHeight(i) for i in range(shown))
+        h = self.table.horizontalHeader().sizeHint().height() + rows_h + 2 * self.table.frameWidth() + 2
         self.table.setFixedHeight(h)
         if not rows:
             self.table.setRowCount(1)
@@ -353,17 +391,17 @@ class Monitor(QWidget):
             return
         lim = self.settings["limits"]
         cur = a.currency if a else "USD"
-        sym, share = r.get("largest_position") or [None, 0]
         sec, sshare = r.get("largest_sector") or [None, 0]
         items = [
             ("Beta to SPY", f"{r['beta']:.2f}" if r.get("beta") is not None else "–", "beta", r.get("beta")),
             ("VaR 95% · 1 day", money(r.get("var95_hist"), cur), "var95_share", r.get("var95_share")),
-            ("Bad-day average", money(r.get("es95"), cur), None, None),
             ("Volatility / year", pct(r.get("vol_annual")), None, None),
             ("SPY −5% →", money(r.get("stress_spy_minus_5"), cur, sign=True), None, None),
             ("Avg correlation", f"{r['avg_correlation']:.2f}" if r.get("avg_correlation") is not None else "–",
              None, None),
-            (f"Largest · {sym or '–'}", pct(share), "position_share", share),
+            ("Open risk · stops", pct((r.get("stop_risk") or {}).get("open_risk_pct")), "open_risk",
+             (r.get("stop_risk") or {}).get("open_risk_pct")),
+            ("Bad-day average", money(r.get("es95"), cur), None, None),
             (f"Sector · {sec or '–'}", pct(sshare), "sector_share", sshare),
         ]
         for i, (name, value, key, raw) in enumerate(items):
@@ -419,7 +457,11 @@ class Monitor(QWidget):
             if lab.wordWrap() and not lab.isHidden() and lab.width() > 0:
                 lab.setMinimumHeight(lab.heightForWidth(lab.width()))
         self.layout().activate()
-        self.setFixedHeight(self.layout().totalSizeHint().height())
+        h = self.layout().totalSizeHint().height()
+        screen = self.screen().availableGeometry() if self.screen() else None
+        if screen is not None and h > screen.height() - 20 and not self.compact:
+            h = screen.height() - 20                  # never taller than the screen
+        self.setFixedHeight(h)
 
     def contextMenuEvent(self, e):
         m = QMenu(self)
@@ -461,7 +503,7 @@ class Monitor(QWidget):
                 self.toggle_compact()
         except (OSError, ValueError, KeyError):
             screen = QGuiApplication.primaryScreen().availableGeometry()
-            self.move(screen.right() - 420, screen.top() + 40)
+            self.move(screen.right() - WIDTH - 20, screen.top() + 40)
 
     def closeEvent(self, e):
         try:

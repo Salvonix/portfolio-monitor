@@ -20,6 +20,8 @@ def test_the_window_shows_the_demo_account_risk_and_outlook():
     assert w.table.rowCount() == 4 and w.table.item(0, 0).text() == "NVDA"
     assert "Conditions:" in w.out_title.text()
     assert "Technology" in w.warn.text()
+    assert w.table.columnCount() == 7 and w.table.item(0, 5).text().endswith("%")
+    assert w.cells["open_risk"].text().endswith("%")
     w.toggle_compact()
     assert w.summary.isVisibleTo(w) and not w.body.isVisibleTo(w)
     w._got_account(None, "OpenD is not running")       # keeps the last account, shows the error

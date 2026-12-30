@@ -19,18 +19,28 @@ from portmon.account import OpenDError, opend_listening
 OHLC = ["open", "high", "low", "close"]
 
 
-def _cache_file(symbol: str) -> Path:
+def code(key: str) -> str:
+    """OpenD's code for a key: "SPY" -> "US.SPY", "JP.1699" stays as it is."""
+    return key if "." in key and key.split(".", 1)[0] in MARKETS else f"US.{key}"
+
+
+MARKETS = {"US", "JP", "HK", "SH", "SZ", "SG", "AU", "MY", "CA"}
+
+
+def _cache_file(key: str) -> Path:
     d = paths.home() / "prices"
     d.mkdir(parents=True, exist_ok=True)
-    return d / f"{symbol.upper()}.csv"
+    return d / f"{key.upper().replace('.', '_')}.csv"
 
 
 def daily_bars(symbols, days: int = 365, host: str = "127.0.0.1", port: int = 11111,
-               fetch=None, today: date | None = None, max_age_hours: float = 6.0) -> dict[str, pd.DataFrame]:
+               fetch=None, today: date | None = None, max_age_hours: float = 6.0,
+               failed: list | None = None) -> dict[str, pd.DataFrame]:
     """Daily open/high/low/close per symbol (index: dates), cached per symbol for ``max_age_hours``.
 
-    ``fetch(symbol, start, end) -> DataFrame with OHLC columns indexed by date`` replaces OpenD (tests).
-    A symbol OpenD has no history for is left out.
+    Keys are US symbols ("SPY") or market-prefixed codes ("JP.1699"). ``fetch(key, start, end) ->
+    DataFrame with OHLC columns indexed by date`` replaces OpenD (tests). A symbol whose history fails
+    (unknown to OpenD, no quote rights for its market) is left out and named in ``failed``.
     """
     today = today or date.today()
     start = pd.Timestamp(today - timedelta(days=days))
@@ -45,7 +55,12 @@ def daily_bars(symbols, days: int = 365, host: str = "127.0.0.1", port: int = 11
     if missing:
         fetch = fetch or _opend_fetch(host, port)
         for s in missing:
-            b = fetch(s, start.date(), today)
+            try:
+                b = fetch(s, start.date(), today)
+            except OpenDError as exc:
+                if failed is not None:
+                    failed.append(f"{s}: {exc}")
+                continue
             if b is None or not len(b):
                 continue
             b = b[OHLC].astype(float).sort_index()
@@ -66,11 +81,19 @@ def _opend_fetch(host: str, port: int):
     import moomoo as mm
 
     def fetch(symbol: str, start: date, end: date) -> pd.DataFrame:
+        try:
+            return opend(symbol, start, end)
+        except OpenDError:
+            if code(symbol).startswith("US."):
+                raise
+            return yahoo(symbol, start, end)       # no OpenD quote rights for that market: try Yahoo
+
+    def opend(symbol: str, start: date, end: date) -> pd.DataFrame:
         ctx = mm.OpenQuoteContext(host=host, port=port)
         try:
             frames, key = [], None
             for _ in range(20):
-                ret, data, key = ctx.request_history_kline(f"US.{symbol}", start=str(start), end=str(end),
+                ret, data, key = ctx.request_history_kline(code(symbol), start=str(start), end=str(end),
                                                            ktype=mm.KLType.K_DAY, autype=mm.AuType.QFQ,
                                                            max_count=1000, page_req_key=key)
                 if ret != mm.RET_OK:
@@ -85,6 +108,30 @@ def _opend_fetch(host: str, port: int):
         return k[OHLC]
 
     return fetch
+
+
+YAHOO_SUFFIX = {"JP": ".T", "HK": ".HK", "SG": ".SI", "AU": ".AX", "CA": ".TO"}
+
+
+def yahoo(key: str, start: date, end: date) -> pd.DataFrame:
+    """Daily bars from Yahoo for a non-US code ("JP.1699" -> "1699.T"), split-adjusted."""
+    market, _, symbol = code(key).partition(".")
+    if market not in YAHOO_SUFFIX:
+        raise OpenDError(f"{key}: no Yahoo symbol for market {market}")
+    try:
+        import yfinance as yf
+    except ImportError as exc:
+        raise OpenDError(f"{key}: yfinance is not installed") from exc
+    try:
+        df = yf.Ticker(symbol + YAHOO_SUFFIX[market]).history(start=str(start), end=str(end + timedelta(days=1)),
+                                                               interval="1d", auto_adjust=True)
+    except Exception as exc:  # network, rate limit
+        raise OpenDError(f"{key}: Yahoo: {exc}") from exc
+    if df is None or df.empty:
+        raise OpenDError(f"{key}: Yahoo has no history for {symbol + YAHOO_SUFFIX[market]}")
+    df.columns = [c.lower() for c in df.columns]
+    df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
+    return df[OHLC]
 
 
 def snapshots(symbols, host: str = "127.0.0.1", port: int = 11111) -> pd.DataFrame:
